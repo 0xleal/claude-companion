@@ -45,10 +45,10 @@ func TestEndToEnd(t *testing.T) {
 
 		switch e := event.(type) {
 		case hook.SessionStartEvent:
-			store.SetSession(e.SessionID)
+			store.EnsureSession(e.SessionID)
 		case hook.ToolUseEvent:
 			if e.ToolName == "Read" {
-				store.AddRead(e.FilePath, e.Offset, e.Limit, 5)
+				store.AddRead(e.SessionID, e.FilePath, e.Offset, e.Limit, 5)
 			}
 		}
 		select {
@@ -120,9 +120,9 @@ func TestEndToEnd_SessionEnd(t *testing.T) {
 			return
 		}
 
-		switch event.(type) {
+		switch e := event.(type) {
 		case hook.SessionEndEvent:
-			store.SetSessionEnded(true)
+			store.SetSessionEnded(e.SessionID, true)
 		}
 		select {
 		case done <- struct{}{}:

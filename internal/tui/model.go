@@ -76,6 +76,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.store.Reset()
 			m.cursor = 0
 			m.expanded = make(map[string]bool)
+		case keys.matches(msg, "n"):
+			m.store.NextSession()
+			m.cursor = 0
+			m.expanded = make(map[string]bool)
+		case keys.matches(msg, "p"):
+			m.store.PrevSession()
+			m.cursor = 0
+			m.expanded = make(map[string]bool)
 		}
 
 	case tea.WindowSizeMsg:

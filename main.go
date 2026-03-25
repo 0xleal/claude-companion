@@ -69,7 +69,7 @@ func runTUI(sockPath string) error {
 		}
 	}
 
-	var transcriptStop func()
+	transcriptStops := make(map[string]func())
 
 	srv, err := ipc.NewServer(sockPath, func(raw []byte) {
 		// Messages are prefixed: "eventType\tjson"
@@ -87,32 +87,33 @@ func runTUI(sockPath string) error {
 
 		switch e := event.(type) {
 		case hook.SessionStartEvent:
-			if store.SessionID() != "" && store.SessionID() != e.SessionID {
-				store.Reset()
+			store.EnsureSession(e.SessionID)
+			store.SetSessionEnded(e.SessionID, false)
+			store.SetTranscriptPath(e.SessionID, e.TranscriptPath)
+
+			// Stop existing poller for this session if any
+			if stop, ok := transcriptStops[e.SessionID]; ok {
+				stop()
 			}
-			store.SetSession(e.SessionID)
-			store.SetSessionEnded(false)
-			if transcriptStop != nil {
-				transcriptStop()
-			}
+			sessionID := e.SessionID // capture for closure
 			poller := transcript.NewPoller(e.TranscriptPath)
-			transcriptStop = poller.Start(5*time.Second, func(u transcript.Usage) {
-				store.UpdateTokens(u.Input, u.Output, u.CacheRead, u.CacheCreation)
+			transcriptStops[e.SessionID] = poller.Start(5*time.Second, func(u transcript.Usage) {
+				store.UpdateTokens(sessionID, u.Input, u.Output, u.CacheRead, u.CacheCreation)
 				notify()
 			})
 
 		case hook.SessionEndEvent:
-			store.SetSessionEnded(true)
+			store.SetSessionEnded(e.SessionID, true)
 
 		case hook.ToolUseEvent:
 			switch e.ToolName {
 			case "Read":
 				totalLines := countLinesCached(e.FilePath)
-				store.AddRead(e.FilePath, e.Offset, e.Limit, totalLines)
+				store.AddRead(e.SessionID, e.FilePath, e.Offset, e.Limit, totalLines)
 			case "Edit":
-				store.AddEdit(e.FilePath, e.OldString, e.NewString)
+				store.AddEdit(e.SessionID, e.FilePath, e.OldString, e.NewString)
 			case "Write":
-				store.AddWrite(e.FilePath, e.Content)
+				store.AddWrite(e.SessionID, e.FilePath, e.Content)
 			}
 		}
 		notify()
@@ -127,8 +128,8 @@ func runTUI(sockPath string) error {
 	p := tea.NewProgram(m, tea.WithAltScreen())
 	_, err = p.Run()
 
-	if transcriptStop != nil {
-		transcriptStop()
+	for _, stop := range transcriptStops {
+		stop()
 	}
 	return err
 }

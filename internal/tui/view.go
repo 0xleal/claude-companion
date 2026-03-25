@@ -123,7 +123,7 @@ func (m Model) renderStatusBar() string {
 	cost := estimateCost(tokens)
 	costStr := fmt.Sprintf("~$%.2f", cost)
 
-	sessionStr := fmt.Sprintf("session: %s", truncate(m.store.SessionID(), 6))
+	sessionStr := fmt.Sprintf("session: %s (%d/%d)", truncate(m.store.SessionID(), 6), m.store.ActiveIndex(), m.store.SessionCount())
 	if m.store.SessionEnded() {
 		sessionStr += " (ended)"
 	}
