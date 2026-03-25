@@ -5,10 +5,16 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/franciscoleal/claude-eye/internal/hook"
 	"github.com/franciscoleal/claude-eye/internal/ipc"
 	"github.com/franciscoleal/claude-eye/internal/settings"
+	"github.com/franciscoleal/claude-eye/internal/state"
+	"github.com/franciscoleal/claude-eye/internal/transcript"
+	"github.com/franciscoleal/claude-eye/internal/tui"
 )
 
 const defaultSocketPath = "~/.claude-eye/sock"
@@ -52,10 +58,148 @@ func settingsPath() string {
 	return filepath.Join(home, ".claude", "settings.json")
 }
 
+func runTUI(sockPath string) error {
+	store := state.NewStore()
+	events := make(chan struct{}, 100)
+
+	notify := func() {
+		select {
+		case events <- struct{}{}:
+		default:
+		}
+	}
+
+	var transcriptStop func()
+
+	srv, err := ipc.NewServer(sockPath, func(raw []byte) {
+		// Messages are prefixed: "eventType\tjson"
+		parts := splitFirst(raw, '\t')
+		if len(parts) != 2 {
+			return
+		}
+		eventType := string(parts[0])
+		data := parts[1]
+
+		event, err := hook.Parse(eventType, data)
+		if err != nil || event == nil {
+			return
+		}
+
+		switch e := event.(type) {
+		case hook.SessionStartEvent:
+			if store.SessionID() != "" && store.SessionID() != e.SessionID {
+				store.Reset()
+			}
+			store.SetSession(e.SessionID)
+			store.SetSessionEnded(false)
+			if transcriptStop != nil {
+				transcriptStop()
+			}
+			poller := transcript.NewPoller(e.TranscriptPath)
+			transcriptStop = poller.Start(5*time.Second, func(u transcript.Usage) {
+				store.UpdateTokens(u.Input, u.Output, u.CacheRead, u.CacheCreation)
+				notify()
+			})
+
+		case hook.SessionEndEvent:
+			store.SetSessionEnded(true)
+
+		case hook.ToolUseEvent:
+			switch e.ToolName {
+			case "Read":
+				totalLines := countLinesCached(e.FilePath)
+				store.AddRead(e.FilePath, e.Offset, e.Limit, totalLines)
+			case "Edit":
+				store.AddEdit(e.FilePath, e.OldString, e.NewString)
+			case "Write":
+				store.AddWrite(e.FilePath, e.Content)
+			}
+		}
+		notify()
+	})
+	if err != nil {
+		return fmt.Errorf("start socket server: %w", err)
+	}
+	defer srv.Close()
+	go srv.Listen()
+
+	m := tui.NewModel(store, events)
+	p := tea.NewProgram(m, tea.WithAltScreen())
+	_, err = p.Run()
+
+	if transcriptStop != nil {
+		transcriptStop()
+	}
+	return err
+}
+
+func splitFirst(data []byte, sep byte) [][]byte {
+	for i, b := range data {
+		if b == sep {
+			return [][]byte{data[:i], data[i+1:]}
+		}
+	}
+	return [][]byte{data}
+}
+
+var lineCountCache = make(map[string]lineCountEntry)
+
+type lineCountEntry struct {
+	mtime time.Time
+	count int
+}
+
+func countLinesCached(path string) int {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	if entry, ok := lineCountCache[path]; ok && entry.mtime.Equal(info.ModTime()) {
+		return entry.count
+	}
+	count := countLines(path)
+	lineCountCache[path] = lineCountEntry{mtime: info.ModTime(), count: count}
+	return count
+}
+
+func countLines(path string) int {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+
+	count := 0
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := f.Read(buf)
+		for i := 0; i < n; i++ {
+			if buf[i] == '\n' {
+				count++
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	if count == 0 {
+		fi, err := os.Stat(path)
+		if err == nil && fi.Size() > 0 {
+			count = 1
+		}
+	}
+	return count
+}
+
 func main() {
-	if len(os.Args) < 2 {
-		fmt.Println("TUI mode — not yet implemented")
-		os.Exit(0)
+	// TUI mode: no subcommand, or just flags (e.g. --socket)
+	if len(os.Args) < 2 || strings.HasPrefix(os.Args[1], "--") {
+		sockPath := socketPath(os.Args[1:])
+		if err := runTUI(sockPath); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		return
 	}
 
 	switch os.Args[1] {
